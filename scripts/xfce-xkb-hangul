@@ -1,0 +1,592 @@
+#!/usr/bin/env python3
+"""Session setup, conservative rollback and diagnostics; no background daemon."""
+import argparse
+import configparser
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = "0.2.0"
+GROUP = "Xfce XKB Hangul"
+ROOT = "__root__"
+BEGIN = "# BEGIN xfce-xkb-hangul\n"
+END = "# END xfce-xkb-hangul\n"
+ENV_BLOCK = (BEGIN + "export GTK_IM_MODULE=fcitx\nexport QT_IM_MODULE=fcitx\n"
+             "export XMODIFIERS=@im=fcitx\n" + END)
+REQUIRED_ADDONS = {"keyboard", "hangul", "xcb", "xim", "dbus", "dbusfrontend"}
+PANEL_MODULE = "fcitx-indicator"
+CONTROLLER = ["gdbus", "call", "--session", "--dest", "org.fcitx.Fcitx5",
+              "--object-path", "/controller", "--method"]
+
+
+def run(args, check=True):
+    result = subprocess.run(args, text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env={**os.environ, "LC_ALL": "C"})
+    if check and result.returncode:
+        raise RuntimeError(f"{' '.join(args)}: {result.stderr.strip() or result.stdout.strip()}")
+    return result
+
+
+def read(path):
+    return path.read_text(encoding="utf-8") if path.exists() else None
+
+
+def atomic(path, text, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Never replace a user's symlink with a regular file.
+    if path.is_symlink():
+        raise RuntimeError(f"Refusing to replace symlink: {path}")
+    fd, temporary = tempfile.mkstemp(prefix=".xh-", dir=path.parent)
+    try:
+        os.fchmod(fd, path.stat().st_mode & 0o777 if path.exists() else mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def ini(text):
+    parser = configparser.ConfigParser(interpolation=None, delimiters=("=",),
+                                       comment_prefixes=("#",), strict=True)
+    parser.optionxform = str
+    parser.read_string(f"[{ROOT}]\n" + (text or ""))
+    return {section: dict(parser[section]) for section in parser.sections()}
+
+
+def dump(document):
+    output = []
+    for section in sorted(document, key=lambda s: (s != ROOT, s)):
+        values = document[section]
+        if section != ROOT:
+            output.append(f"[{section}]\n")
+        output.extend(f"{key}={values[key]}\n" for key in sorted(values))
+        output.append("\n")
+    return "".join(output).lstrip("\n")
+
+
+def set_list(document, parent, name, values):
+    path = f"{parent}/{name}"
+    document.setdefault(parent, {}).pop(name, None)
+    for section in list(document):
+        if section == path or section.startswith(path + "/"):
+            del document[section]
+    if values:
+        document[path] = {str(n): value for n, value in enumerate(values)}
+    else:
+        document[parent][name] = ""
+
+
+def get_list(document, parent, name):
+    values = document.get(f"{parent}/{name}", {})
+    return [values[key] for key in sorted(values, key=lambda k: int(k)) if values[key]]
+
+
+def config_document(text):
+    document = ini(text)
+    set_list(document, "Hotkey", "EnumerateForwardKeys", ["Super+space"])
+    # The Fcitx default for forward GROUP switching is the same key.
+    for name in ("EnumerateGroupForwardKeys", "TriggerKeys", "AltTriggerKeys",
+                 "ActivateKeys", "DeactivateKeys", "EnumerateBackwardKeys",
+                 "EnumerateGroupBackwardKeys", "TogglePreedit"):
+        keys = get_list(document, "Hotkey", name)
+        remaining = [key for key in keys if key.lower() != "super+space"]
+        if remaining != keys or (name == "EnumerateGroupForwardKeys" and not keys):
+            set_list(document, "Hotkey", name, remaining)
+    document["Hotkey"]["EnumerateSkipFirst"] = "False"
+    document.setdefault("Behavior", {}).update({"ShareInputState": "All", "ActiveByDefault": "False",
+                                                "resetStateWhenFocusIn": "No"})
+    disabled = set(get_list(document, "Behavior", "DisabledAddons"))
+    enabled = set(get_list(document, "Behavior", "EnabledAddons"))
+    set_list(document, "Behavior", "EnabledAddons", sorted((enabled | REQUIRED_ADDONS) - {"xfce-xkb-hangul"}))
+    set_list(document, "Behavior", "DisabledAddons", sorted((disabled - REQUIRED_ADDONS) | {"xfce-xkb-hangul"}))
+    return document
+
+
+def profile_document(text):
+    document = ini(text)
+    groups = [(int(match[1]), values.get("Name", "")) for section, values in document.items()
+              if (match := re.fullmatch(r"Groups/(\d+)", section))]
+    own = [number for number, name in groups if name == GROUP]
+    if len(own) > 1:
+        raise RuntimeError("Several managed groups exist; restore the profile backup first")
+    index = own[0] if own else max((number for number, _ in groups), default=-1) + 1
+    section = f"Groups/{index}"
+    for name in list(document):
+        if name == section or name.startswith(section + "/"):
+            del document[name]
+    document[section] = {"Name": GROUP, "Default Layout": "us", "DefaultIM": "hangul"}
+    for n, method in enumerate(("keyboard-us", "keyboard-ru", "hangul")):
+        document[f"{section}/Items/{n}"] = {"Name": method, "Layout": ""}
+    order = [name for _, name in sorted(document.get("GroupOrder", {}).items(),
+                                       key=lambda item: int(item[0])) if name and name != GROUP]
+    for _, name in groups:
+        if name and name != GROUP and name not in order:
+            order.append(name)
+    document["GroupOrder"] = {str(n): name for n, name in enumerate([GROUP] + order)}
+    return document
+
+
+def prepend_block(text):
+    text = text or ""
+    if BEGIN in text:
+        if ENV_BLOCK not in text:
+            raise RuntimeError("The managed environment block was edited; refusing to overwrite it")
+        return text
+    if text.startswith("#!"):
+        first, separator, rest = text.partition("\n")
+        return first + "\n" + ENV_BLOCK + rest
+    return ENV_BLOCK + text
+
+
+def restore_ini(before, after, current):
+    """Three-way merge: restore only values that still equal our last write."""
+    old, ours, live = ini(before), ini(after), ini(current)
+    if live == ours:
+        return before, []
+    conflicts = []
+    for section in set(old) | set(ours):
+        a, b = old.get(section, {}), ours.get(section, {})
+        for key in set(a) | set(b):
+            if a.get(key) == b.get(key):
+                continue
+            target = live.setdefault(section, {})
+            if target.get(key) != b.get(key):
+                conflicts.append(f"{section}/{key}")
+            elif key in a:
+                target[key] = a[key]
+            else:
+                target.pop(key, None)
+        if section not in old and not live.get(section):
+            live.pop(section, None)
+    if before is None and not any(live.values()):
+        return None, conflicts
+    return dump(live), conflicts
+
+
+def profile_groups(document):
+    result = {}
+    for section, values in document.items():
+        if re.fullmatch(r"Groups/\d+", section):
+            name = values.get("Name", "")
+            if name in result:
+                raise RuntimeError(f"Duplicate profile group: {name}")
+            result[name] = {key[len(section):]: value for key, value in document.items()
+                            if key == section or key.startswith(section + "/")}
+    return result
+
+
+def restore_profile(before, after, current):
+    # Fcitx saves groups using its own iteration order, renumbering Groups/N.
+    # Group identity is its Name; numeric on-disk indices are not stable.
+    old, ours, live = ini(before), ini(after), ini(current)
+    a, b, c = (profile_groups(document) for document in (old, ours, live))
+    conflicts = []
+    live_group = c.get(GROUP)
+    managed_group = b.get(GROUP)
+    if live_group and managed_group:
+        # Fcitx saves the last active non-first method as DefaultIM on exit.
+        methods = {v.get("Name") for k, v in managed_group.items() if k.startswith("/Items/")}
+        if live_group[""].get("DefaultIM") in methods:
+            live_group = {**live_group, "": {**live_group[""], "DefaultIM": managed_group[""].get("DefaultIM")}}
+    if live_group == managed_group:
+        if GROUP in a:
+            c[GROUP] = a[GROUP]
+        else:
+            c.pop(GROUP, None)
+    elif c.get(GROUP) != a.get(GROUP):
+        conflicts.append(GROUP)
+    def order(document):
+        return [value for key, value in sorted(document.get("GroupOrder", {}).items(),
+                                               key=lambda item: int(item[0]))]
+    names = order(old) if order(live) == order(ours) else order(live)
+    names = [name for name in names if name in c]
+    names += [name for name in c if name not in names]
+    result = {section: values for section, values in live.items()
+              if not re.match(r"Groups/\d+(?:/|$)", section) and section != "GroupOrder"}
+    for index, (name, sections) in enumerate(c.items()):
+        for suffix, values in sections.items():
+            result[f"Groups/{index}{suffix}"] = values
+    result["GroupOrder"] = {str(n): name for n, name in enumerate(names)}
+    extra = lambda doc: {k: v for k, v in doc.items() if v and
+                             not re.match(r"Groups/\d+(?:/|$)", k) and k != "GroupOrder"}
+    if c == a and names == order(old) and extra(live) == extra(old):
+        return before, conflicts
+    return dump(result), conflicts
+
+
+class Setup:
+    def __init__(self, home=None, config=None, state=None):
+        self.home = Path(home or Path.home())
+        self.config = Path(config or os.environ.get("XDG_CONFIG_HOME") or self.home / ".config")
+        self.state = Path(state or os.environ.get("XDG_STATE_HOME") or self.home / ".local/state") / "xfce-xkb-hangul"
+        self.journal_path = self.state / "changes.json"
+        self.journal = json.loads(read(self.journal_path) or '{"files": {}, "panel": {}}')
+
+    def save(self):
+        self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic(self.journal_path, json.dumps(self.journal, ensure_ascii=False, indent=2) + "\n")
+
+    @contextlib.contextmanager
+    def lock(self):
+        self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with (self.state / "lock").open("w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise RuntimeError("Another setup/restore is running") from error
+            self.journal = json.loads(read(self.journal_path) or '{"files": {}, "panel": {}}')
+            yield
+
+    def write(self, path, content, kind="file", mode=0o600):
+        current = read(path)
+        if current == content:
+            return
+        key = str(path)
+        entry = self.journal["files"].get(key)
+        if entry is None:
+            entry = {"before": current, "after": content, "kind": kind}
+            self.journal["files"][key] = entry
+        else:
+            if current != entry["after"]:
+                # Updates may reapply required settings. Retain the user's later
+                # changes as the new rollback baseline, not just the first backup.
+                entry.setdefault("history", []).append(current)
+                if entry["kind"] == "ini":
+                    entry["before"], _ = restore_ini(entry["before"], entry["after"], current)
+                elif entry["kind"] == "profile":
+                    entry["before"], _ = restore_profile(entry["before"], entry["after"], current)
+                elif entry["kind"] == "file":
+                    entry["before"] = current
+            entry["after"] = content
+        # Persist the undo operation before the mutation (crash recovery).
+        self.save()
+        atomic(path, content, mode=mode)
+
+    def configure(self, executable, system_xinitrc="/etc/xdg/xfce4/xinitrc"):
+        if self.journal.get("active") is False:
+            # A new installation starts a new baseline after a previous restore.
+            archive = self.state / f"changes-{time.time_ns()}.json"
+            atomic(archive, json.dumps(self.journal, ensure_ascii=False, indent=2) + "\n")
+            self.journal = {"files": {}, "panel": {}}
+        base = self.config / "fcitx5"
+        config_path = base / "config"
+        source = read(config_path)
+        legacy = self.journal["files"].get(str(config_path))
+        if legacy and self.journal.get("version", "").startswith("0.1."):
+            source, _ = restore_ini(legacy["before"], legacy["after"], source)
+        self.write(config_path, dump(config_document(source)), "ini")
+        self.write(base / "profile", dump(profile_document(read(base / "profile"))), "profile")
+        path = base / "conf/xcb.conf"
+        document = ini(read(path))
+        document[ROOT]["Allow Overriding System XKB Settings"] = "True"
+        self.write(path, dump(document), "ini")
+        path = base / "conf/hangul.conf"
+        document = ini(read(path))
+        document[ROOT].update({"Keyboard": "Dubeolsik", "HanjaMode": "False", "WordCommit": "False"})
+        self.write(path, dump(document), "ini")
+        # Xfce's startxfce4 reads this before it starts the session manager.
+        path = self.config / "xfce4/xinitrc"
+        existing = read(path)
+        if existing is None:
+            existing = f'#!/bin/sh\nexec /bin/sh "{system_xinitrc}" "$@"\n'
+            self.write(path, prepend_block(existing), mode=0o700)
+        else:
+            self.write(path, prepend_block(existing), "block")
+        # Display managers commonly read .xprofile. Existing startx scripts can
+        # bypass startxfce4, so put the same idempotent exports before their exec.
+        self.write(self.home / ".xprofile", prepend_block(read(self.home / ".xprofile")), "block")
+        if (self.home / ".xinitrc").exists():
+            self.write(self.home / ".xinitrc", prepend_block(read(self.home / ".xinitrc")), "block")
+        # Same filename masks the distribution's fcitx5 autostart entry.
+        self.write(self.config / "autostart/org.fcitx.Fcitx5.desktop",
+                   "[Desktop Entry]\nType=Application\nName=Fcitx 5\n"
+                   f'Exec="{executable}" session\nOnlyShowIn=XFCE;\n'
+                   "Terminal=false\nX-GNOME-Autostart-enabled=true\n")
+        # Disable only identifiable competing entries, keeping full backups.
+        autostart_dirs = [self.config / "autostart"] + [Path(p) / "autostart" for p in
+            os.environ.get("XDG_CONFIG_DIRS", "/etc/xdg").split(":") if p]
+        seen = {"org.fcitx.Fcitx5.desktop"}
+        for directory in autostart_dirs:
+            for desktop in sorted(directory.glob("*.desktop")):
+                if desktop.name in seen:
+                    continue
+                seen.add(desktop.name)
+                text = read(desktop) or ""
+                match = re.search(r"^Exec=(.*)$", text, re.M)
+                if match and re.search(r"(?<![\w-])(fcitx5|xfce-hangul-bridge)(?=\s|$)", match[1]):
+                    document = ini(text)
+                    document.setdefault("Desktop Entry", {})["Hidden"] = "true"
+                    self.write(self.config / "autostart" / desktop.name, dump(document), "ini")
+        self.journal["version"] = VERSION
+        self.journal["active"] = True
+        self.save()
+
+    def panel(self, restore=False):
+        """Update typed xfconf properties and retain the original plugin ID/position."""
+        channel = "xfce4-panel"
+        props = run(["xfconf-query", "-c", channel, "-l"]).stdout.splitlines()
+        entries = self.journal.setdefault("panel", {})
+
+        def values(prop, ch):
+            result = run(["xfconf-query", "-c", ch, "-p", prop], check=False)
+            if result.returncode:
+                return None
+            lines = result.stdout.splitlines()
+            if lines and lines[0].startswith("Value is an array"):
+                return [line for line in lines[1:] if line]
+            return lines
+
+        def put(prop, ch, live, items, kind):
+            args = ["xfconf-query", "-c", ch, "-p", prop]
+            if items is None:
+                if live is not None:
+                    run(args + ["-r"])
+                return
+            if live is None:
+                args.append("-n")
+            if kind.endswith("[]"):
+                args.append("-a")
+            for item in items:
+                args += ["-t", kind.removesuffix("[]"), "-s", item]
+            run(args)
+
+        def change(prop, before, after, kind, ch=channel):
+            if before == after:
+                return
+            key = prop if ch == channel else ch + ":" + prop
+            entry = entries.setdefault(key, {"before": before})
+            entry.update({"after": after, "kind": kind, "channel": ch})
+            self.save()
+            put(prop, ch, before, after, kind)
+
+        if restore:
+            for key, entry in reversed(list(entries.items())):
+                ch = entry.get("channel", channel)
+                prop = key.split(":", 1)[-1]
+                kind = entry.get("kind", "string[]")
+                live = values(prop, ch)
+                if live == entry["before"]:
+                    continue
+                if live == entry["after"]:
+                    put(prop, ch, live, entry["before"], kind)
+                elif live is not None and kind.endswith("[]"):
+                    added = set(entry["after"] or []) - set(entry["before"] or [])
+                    keep = [value for value in live if value not in added]
+                    if keep != live:
+                        put(prop, ch, live, keep or None, kind)
+                else:
+                    print(f"KEPT: changed setting {ch} {prop}")
+            return
+
+        panels = values("/panels", channel) or []
+        if not panels or not all(p.isdecimal() for p in panels):
+            raise RuntimeError("Open the Xfce panel in this session before running setup")
+        lists = {f"/panels/panel-{p}/plugin-ids": values(f"/panels/panel-{p}/plugin-ids", channel)
+                 for p in panels}
+        used = {n for ids in lists.values() for n in (ids or [])}
+        plugins = {f"/plugins/plugin-{n}": values(f"/plugins/plugin-{n}", channel) for n in used}
+        installed = any(v == [PANEL_MODULE] for v in plugins.values())
+        for prop, name in plugins.items():
+            if name == ["xkb"]:
+                change(prop, name, [PANEL_MODULE], "string")
+                installed = True
+            elif name == ["systray"]:
+                for suffix, icons in (("hidden-items", ["Fcitx"]),
+                                      ("hidden-legacy-items", ["fcitx", "Fcitx5 Tray Window"])):
+                    path = f"{prop}/{suffix}"
+                    before = values(path, channel)
+                    change(path, before, list(dict.fromkeys((before or []) + icons)), "string[]")
+        if not installed:
+            existing = [int(m[1]) for p in props if (m := re.match(r"/plugins/plugin-(\d+)(?:/|$)", p))]
+            new_id = str(max(existing + [int(n) for n in used] + [0]) + 1)
+            # Resume an interrupted setup between allocating the plugin and attaching it.
+            for prop, entry in entries.items():
+                match = re.fullmatch(r"/plugins/plugin-(\d+)", prop)
+                if (match and match[1] not in used and entry["before"] is None and
+                        entry["after"] == [PANEL_MODULE] and values(prop, channel) == [PANEL_MODULE]):
+                    new_id = match[1]
+                    break
+            path = next(iter(lists))
+            plugin_path = f"/plugins/plugin-{new_id}"
+            change(plugin_path, values(plugin_path, channel), [PANEL_MODULE], "string")
+            change(path, lists[path], (lists[path] or []) + [new_id], "int[]")
+
+        group_key = "/Default/XkbOptions/Group"
+        group = values(group_key, "keyboard-layout")
+        if group and "grp:win_space_toggle" in group[0].split(","):
+            remaining = ",".join(k for k in group[0].split(",") if k != "grp:win_space_toggle")
+            change(group_key, group, [remaining], "string", "keyboard-layout")
+
+        shortcuts = "xfce4-keyboard-shortcuts"
+        for prop in run(["xfconf-query", "-c", shortcuts, "-l"], check=False).stdout.splitlines():
+            if re.fullmatch(r"/(?:commands|xfwm4)/custom/<(?:Super|Mod4)>space", prop, re.I):
+                change(prop, values(prop, shortcuts), None, "string", shortcuts)
+
+    def restore(self):
+        conflicts = []
+        for name, entry in reversed(list(self.journal["files"].items())):
+            path = Path(name)
+            current = read(path)
+            before, after = entry["before"], entry["after"]
+            if current == before:
+                continue
+            if entry["kind"] == "profile":
+                result, changed = restore_profile(before, after, current)
+                conflicts.extend(f"{name}: {key}" for key in changed)
+            elif entry["kind"] == "ini":
+                result, changed = restore_ini(before, after, current)
+                conflicts.extend(f"{name}: {key}" for key in changed)
+            elif entry["kind"] == "block" and current and ENV_BLOCK in current:
+                result = current.replace(ENV_BLOCK, "", 1)
+                if before is None and not result:
+                    result = None
+            elif current == after:
+                result = before
+            else:
+                conflicts.append(name)
+                continue
+            if result is None:
+                path.unlink(missing_ok=True)
+            else:
+                atomic(path, result)
+        self.journal["active"] = False
+        self.save()
+        return conflicts
+
+
+def fcitx_running():
+    result = run(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
+                  "--object-path", "/org/freedesktop/DBus", "--method",
+                  "org.freedesktop.DBus.NameHasOwner", "org.fcitx.Fcitx5"])
+    return result.stdout.strip() == "(true,)"
+
+
+def stop_fcitx():
+    if not fcitx_running():
+        return
+    run(["fcitx5-remote", "-e"])
+    for _ in range(50):
+        if not fcitx_running():
+            return
+        time.sleep(0.1)
+    raise RuntimeError("Fcitx5 did not stop; configuration has not been changed")
+
+
+def preflight():
+    if sys.platform != "linux" or not os.environ.get("DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland":
+        raise RuntimeError("Run setup in the target Linux Xfce X11/XLibre session")
+    if os.getuid() == 0:
+        raise RuntimeError("Run as your desktop user, without sudo")
+    for name in ("fcitx5", "fcitx5-remote", "xfconf-query", "gdbus", "pgrep"):
+        if not shutil.which(name):
+            raise RuntimeError(f"Missing dependency: {name}")
+    version = run(["fcitx5", "--version"]).stdout
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", version)
+    if not match or tuple(map(int, match.groups())) < (5, 1, 12):
+        raise RuntimeError(f"Fcitx5 >= 5.1.12 required, found: {version.strip()}")
+    data_dirs = [Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")]
+    data_dirs += [Path(p) for p in os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":") if p]
+    for relative in ("fcitx5/addon/hangul.conf", "xfce4/panel/plugins/fcitx-indicator.desktop"):
+        if not any((directory / relative).is_file() for directory in data_dirs):
+            raise RuntimeError(f"Missing installed file: {relative}")
+    if run(["pgrep", "-u", str(os.getuid()), "-f", "[x]fce-hangul-bridge"], check=False).returncode == 0:
+        raise RuntimeError("The old xfce-hangul-bridge is running; stop it before setup")
+    if not Path("/etc/xdg/xfce4/xinitrc").exists():
+        raise RuntimeError("Missing /etc/xdg/xfce4/xinitrc; unsupported session startup")
+
+
+def doctor(pid=None):
+    failed = False
+    def report(ok, message):
+        nonlocal failed
+        print(("OK: " if ok else "FAIL: ") + message)
+        failed |= not ok
+    report(sys.platform == "linux" and bool(os.environ.get("DISPLAY")) and
+           os.environ.get("XDG_SESSION_TYPE") != "wayland", "X11 session")
+    environment = os.environ
+    if pid:
+        try:
+            entries = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+            environment = dict(e.decode(errors="replace").split("=", 1) for e in entries if b"=" in e)
+        except OSError as error:
+            report(False, str(error))
+            environment = {}
+    for key, expected in (("GTK_IM_MODULE", "fcitx"), ("QT_IM_MODULE", "fcitx"), ("XMODIFIERS", "@im=fcitx")):
+        report(environment.get(key) == expected, f"{key}={environment.get(key, '(unset)')}")
+    try:
+        preflight()
+        report(True, "Fcitx5, Hangul and panel module metadata")
+    except RuntimeError as error:
+        report(False, str(error))
+    state = run(CONTROLLER + ["org.fcitx.Fcitx.Controller1.CurrentInputMethod"], check=False)
+    report(state.returncode == 0, f"Fcitx5 CurrentInputMethod: {state.stdout.strip() or state.stderr.strip()}")
+    members = run(CONTROLLER + ["org.fcitx.Fcitx.Controller1.FullInputMethodGroupInfo", ""], check=False)
+    report(members.returncode == 0 and all(f"'{im}'" in members.stdout for im in
+           ("keyboard-us", "keyboard-ru", "hangul")), "English, Russian and Hangul in the active group")
+    return 1 if failed else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=VERSION)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("setup", help="back up and configure this user; stops Fcitx5")
+    commands.add_parser("restore", help="stop Fcitx5 and undo unchanged managed settings")
+    commands.add_parser("session", help="XDG autostart entry; starts Fcitx5 once")
+    commands.add_parser("doctor", help="read-only diagnostics").add_argument("--pid", type=int)
+    args = parser.parse_args()
+    if args.command == "doctor":
+        return doctor(args.pid)
+    setup = Setup()
+    with setup.lock():
+        if args.command == "setup":
+            preflight()
+            stop_fcitx()
+            setup.configure(str(Path(sys.argv[0]).resolve()))
+            setup.panel()
+            print(f"Configured {VERSION}. Backup: {setup.journal_path}\nLog out of Xfce and log in once.")
+        elif args.command == "restore":
+            if setup.journal.get("active") is False or not (setup.journal["files"] or setup.journal["panel"]):
+                print("There are no active settings to restore.")
+                return 0
+            stop_fcitx()
+            setup.panel(restore=True)
+            conflicts = setup.restore()
+            for conflict in conflicts:
+                print(f"KEPT (changed since setup): {conflict}")
+            print("Restored managed settings. Backups retained. Log out and log in.")
+        elif args.command == "session":
+            if not setup.journal.get("active"):
+                raise RuntimeError("Integration is not configured; run xfce-xkb-hangul setup")
+            preflight()
+            if fcitx_running():
+                return 0
+            # Parent environment comes from the login hooks; exporting here alone
+            # would not fix Brave/Mousepad or other children of xfce4-session.
+            for key, value in (("GTK_IM_MODULE", "fcitx"), ("QT_IM_MODULE", "fcitx"), ("XMODIFIERS", "@im=fcitx")):
+                if os.environ.get(key) != value:
+                    raise RuntimeError(f"{key} is missing from the session; log out/in after setup")
+            # The daemon inherits stdout/stderr. Capturing them here would keep
+            # communicate() waiting for EOF for the lifetime of Fcitx.
+            subprocess.run(["fcitx5", "-d"], check=True, stdin=subprocess.DEVNULL)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (RuntimeError, OSError, ValueError, configparser.Error) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        sys.exit(1)

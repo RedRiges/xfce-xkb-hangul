@@ -1,0 +1,29 @@
+name: Xfce panel and Fcitx5
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  void:
+    runs-on: ubuntu-latest
+    container: ghcr.io/void-linux/void-glibc-full:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies via XBPS
+        run: |
+          xbps-install -Suy xbps
+          ./scripts/package-build-deps.sh
+          xbps-install -y --repository="$PWD/dist" xfce-xkb-hangul-build-deps
+      - name: Build, test and install the package
+        run: |
+          ./scripts/build-void.sh
+          xbps-install -y --repository="$PWD/dist" xfce-xkb-hangul
+      - name: X11 input and panel smoke test
+        run: |
+          xbps-install -y xorg-server-xvfb xauth xdotool mousepad xfce4-settings xfwm4 xwininfo xfce4-session xfce4-xkb-plugin
+          dbus-uuidgen --ensure
+          useradd -m tester
+          runuser -u tester -- env HOME=/home/tester bash tests/desktop-smoke.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: void-x86_64
+          path: |
+            dist/*.xbps
+            dist/*-repodata
