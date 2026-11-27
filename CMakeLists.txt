@@ -6,7 +6,7 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 option(BUILD_PANEL "Build the GTK3 Xfce panel module" ON)
 option(BUILD_INPUT_POLICY "Build the Fcitx5 application input policy addon" ON)
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if(BUILD_INPUT_POLICY)
