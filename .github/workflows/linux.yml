@@ -9,6 +9,7 @@ jobs:
       - name: Install build dependencies via XBPS
         run: |
           xbps-install -Suy xbps
+          xbps-install -y bash
           ./scripts/package-build-deps.sh
           xbps-install -y --repository="$PWD/dist" xfce-xkb-hangul-build-deps
       - name: Build, test and install the package
