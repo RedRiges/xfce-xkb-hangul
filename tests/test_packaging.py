@@ -96,7 +96,7 @@ class PackagingTest(unittest.TestCase):
         self.assertEqual(args[args.index("-A") + 1], "noarch")
         self.assertIn("xfce-xkb-hangul-build-deps-", args[args.index("-n") + 1])
         dependencies = args[args.index("-D") + 1].split()
-        for name in ("cmake", "make", "gcc", "pkg-config", "xfce4-panel-devel", "xfconf-devel", "python3", "gettext", "fcitx5-devel"):
+        for name in ("cmake", "make", "gcc", "pkg-config", "xfce4-panel-devel", "xfconf-devel", "python3", "gettext", "libfcitx5-devel"):
             self.assertTrue(any(dep.startswith(name + ">=") for dep in dependencies), name)
         self.assertEqual(package["files"], ["usr/share/doc/xfce-xkb-hangul-build-deps/README"])
         index = next(call for call in self.calls() if call["name"] == "xbps-rindex")
