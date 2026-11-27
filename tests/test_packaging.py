@@ -20,7 +20,7 @@ import sys
 
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
-entry = {"name": name, "args": args}
+entry = {"name": name, "args": args, "cwd": os.getcwd()}
 if name == "xbps-create":
     entry["files"] = sorted(str(p.relative_to(args[-1])) for p in Path(args[-1]).rglob("*") if p.is_file())
 with open(os.environ["PACKAGING_CALLS"], "a") as log:
@@ -33,11 +33,15 @@ elif name == "ctest":
     sys.exit(int(os.environ.get("PACKAGING_TEST_EXIT", "0")))
 elif name == "xbps-uhelper":
     print("x86_64")
+elif name == "cmake" and "-B" in args:
+    Path(args[args.index("-B") + 1]).mkdir(exist_ok=True)
 elif name == "cmake" and "--install" in args:
     root = Path(os.environ["DESTDIR"])
     files = ["usr/share/xfce4/panel/plugins/fcitx-indicator.desktop", "usr/bin/xfce-xkb-hangul"]
     if not os.environ.get("PACKAGING_SKIP_PANEL"):
         files.append("usr/lib/xfce4/panel/plugins/libfcitx-indicator.so")
+    if not os.environ.get("PACKAGING_SKIP_POLICY"):
+        files += ["usr/lib/fcitx5/libxfce-input-policy.so", "usr/share/fcitx5/addon/xfce-input-policy.conf"]
     for relative in files:
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -63,7 +67,7 @@ class PackagingTest(unittest.TestCase):
             shutil.copytree(PROJECT / name, self.root / name, ignore=shutil.ignore_patterns("__pycache__"))
         self.bin = self.root / "fake-bin"
         self.bin.mkdir()
-        for name in ("cmake", "ctest", "make", "cc", "pkg-config", "python3", "uname",
+        for name in ("cmake", "ctest", "make", "cc", "c++", "pkg-config", "python3", "uname",
                      "xbps-create", "xbps-rindex", "xbps-uhelper", "sudo", "doas",
                      "xbps-install", "xbps-remove", "xbps-pkgdb"):
             file = self.bin / name
@@ -92,7 +96,7 @@ class PackagingTest(unittest.TestCase):
         self.assertEqual(args[args.index("-A") + 1], "noarch")
         self.assertIn("xfce-xkb-hangul-build-deps-", args[args.index("-n") + 1])
         dependencies = args[args.index("-D") + 1].split()
-        for name in ("cmake", "make", "gcc", "pkg-config", "xfce4-panel-devel", "xfconf-devel", "python3", "gettext"):
+        for name in ("cmake", "make", "gcc", "pkg-config", "xfce4-panel-devel", "xfconf-devel", "python3", "gettext", "fcitx5-devel"):
             self.assertTrue(any(dep.startswith(name + ">=") for dep in dependencies), name)
         self.assertEqual(package["files"], ["usr/share/doc/xfce-xkb-hangul-build-deps/README"])
         index = next(call for call in self.calls() if call["name"] == "xbps-rindex")
@@ -113,6 +117,9 @@ class PackagingTest(unittest.TestCase):
         self.assertIn("usr/lib/xfce4/panel/plugins/libfcitx-indicator.so", package["files"])
         names = [call["name"] for call in calls]
         self.assertLess(names.index("ctest"), names.index("xbps-create"))
+        ctest = next(call for call in calls if call["name"] == "ctest")
+        self.assertEqual(Path(ctest["cwd"]), (self.root / "build").resolve())
+        self.assertNotIn("--test-dir", ctest["args"])
         self.assert_no_installs()
 
     def test_failed_tests_stop_before_packaging(self):
@@ -127,6 +134,12 @@ class PackagingTest(unittest.TestCase):
         self.assertIn("Missing panel module", result.stderr)
         self.assertNotIn("xbps-create", [call["name"] for call in self.calls()])
         self.assert_no_installs()
+
+    def test_missing_policy_module_is_not_packaged(self):
+        result = self.run_script("package-void.sh", PACKAGING_SKIP_POLICY="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Missing input policy", result.stderr)
+        self.assertNotIn("xbps-create", [call["name"] for call in self.calls()])
 
 
 if __name__ == "__main__":

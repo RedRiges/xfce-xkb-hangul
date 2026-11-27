@@ -13,6 +13,8 @@ static const gchar xml[] =
 static const char *ids[] = {"keyboard-us", "keyboard-ru", "hangul", "keyboard-gb"};
 static const char *langs[] = {"en", "ru", "ko", "en"};
 static int active, count = 3;
+static gboolean delay_read;
+static GDBusMethodInvocation *delayed_read;
 
 static void dispatch (GDBusConnection *bus, const gchar *sender, const gchar *path,
                       const gchar *iface, const gchar *method, GVariant *args,
@@ -20,6 +22,10 @@ static void dispatch (GDBusConnection *bus, const gchar *sender, const gchar *pa
 {
     GVariant *reply = NULL;
     if (g_str_equal (method, "CurrentInputMethod")) {
+        if (delay_read && active == 1) {
+            delayed_read = invocation;
+            return;
+        }
         reply = g_variant_new ("(s)", ids[active]);
     } else if (g_str_equal (method, "SetCurrentIM")) {
         const gchar *id;
@@ -68,6 +74,21 @@ int main (int argc, char **argv)
     expect_state (model, 0, -1);
     guint owner = g_bus_own_name_on_connection (conn, "org.fcitx.Fcitx5", 0, NULL, NULL, NULL, NULL);
     expect_state (model, 3, 0);
+    delay_read = TRUE;
+    g_assert_true (xkb_keyboard_next_group (model));
+    gint64 deadline = g_get_monotonic_time () + G_TIME_SPAN_SECOND;
+    while (!delayed_read && g_get_monotonic_time () < deadline) {
+        while (g_main_context_iteration (NULL, FALSE)) {}
+        g_usleep (1000);
+    }
+    g_assert_nonnull (delayed_read);
+    g_assert_cmpint (xkb_keyboard_get_current_group (model), ==, 0);
+    g_assert_true (xkb_keyboard_next_group (model));
+    delay_read = FALSE;
+    g_dbus_method_invocation_return_value (delayed_read, g_variant_new ("(s)", ids[active]));
+    delayed_read = NULL;
+    expect_state (model, 3, 2);
+
     active = 1; /* keyboard shortcut in a client */
     expect_state (model, 3, 1);
     g_assert_true (xkb_keyboard_set_group (model, 2));
@@ -79,14 +100,16 @@ int main (int argc, char **argv)
     g_assert_true (xkb_keyboard_prev_group (model));
     expect_state (model, 3, 2);
     count = 4;
+    expect_state (model, 4, 2); /* Fcitx edits the group without a signal. */
+    count = 3;
     g_dbus_connection_emit_signal (conn, NULL, "/controller", "org.fcitx.Fcitx.Controller1",
                                    "InputMethodGroupsChanged", NULL, NULL);
-    expect_state (model, 4, 2);
+    expect_state (model, 3, 2);
     g_bus_unown_name (owner);
     expect_state (model, 0, -1);
     g_assert_false (xkb_keyboard_next_group (model));
     owner = g_bus_own_name_on_connection (conn, "org.fcitx.Fcitx5", 0, NULL, NULL, NULL, NULL);
-    expect_state (model, 4, 2);
+    expect_state (model, 3, 2);
     g_object_unref (model);
     g_bus_unown_name (owner);
     g_dbus_connection_unregister_object (conn, object);

@@ -512,7 +512,7 @@ xkb_plugin_popup_menu_show (GtkWidget      *widget,
 #else
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS
   gtk_menu_popup (GTK_MENU (plugin->popup), NULL, NULL,
-                  xfce_panel_plugin_position_menu, xkb_plugin_get_plugin (plugin),
+                  xfce_panel_plugin_position_menu, XFCE_PANEL_PLUGIN (plugin),
                   0, event->time);
 G_GNUC_END_IGNORE_DEPRECATIONS
 #endif
@@ -683,7 +683,7 @@ xkb_plugin_layout_image_draw (GtkWidget *widget,
   GtkAllocation         allocation;
   GtkStyleContext      *style_ctx;
   GtkStateFlags         state;
-  PangoFontDescription *desc;
+  PangoFontDescription *desc = NULL;
   GdkRGBA               rgba;
   gint                  actual_hsize, actual_vsize;
   XkbDisplayType        display_type;
@@ -743,6 +743,7 @@ xkb_plugin_layout_image_draw (GtkWidget *widget,
                                    variant_index,
                                    caps_lock_indicator && caps_lock_enabled,
                                    desc, pc, rgba);
+      g_clear_pointer (&desc, pango_font_description_free);
       break;
     }
 

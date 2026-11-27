@@ -9,6 +9,7 @@
 #define OBJECT "/controller"
 #define CONTROLLER "org.fcitx.Fcitx.Controller1"
 #define GROUP_REPLY "(sssa{sv}a(sssssssbsa{sv}))"
+#define GROUP_REFRESH_INTERVAL (G_TIME_SPAN_SECOND)
 
 typedef struct {
     gchar *id, *name, *country, *language;
@@ -18,10 +19,12 @@ typedef struct {
 struct _XkbKeyboard {
     GObject parent;
     GPtrArray *methods;
+    GVariant *group_items;
     gchar *active, *requested, *owner;
     GDBusConnection *bus;
     GCancellable *cancel;
-    guint watch, timer, signal, selection;
+    gint64 next_group_refresh;
+    guint watch, timer, signal, selection, acknowledged_selection;
     gboolean reading, listing, need_list;
 };
 
@@ -111,14 +114,23 @@ static void reply_ready (GObject *source, GAsyncResult *result, gpointer data)
 
     if (r->operation == SELECT_IM) {
         if (r->selection == self->selection) {
-            g_clear_pointer (&self->requested, g_free);
+            if (reply)
+                self->acknowledged_selection = r->selection;
+            else
+                g_clear_pointer (&self->requested, g_free);
             refresh (self);
         }
         if (error) g_warning ("Fcitx5 SetCurrentIM: %s", error->message);
     } else if (r->operation == READ_CURRENT) {
         const gchar *id = NULL;
         self->reading = FALSE;
-        if (reply) g_variant_get (reply, "(&s)", &id);
+        if (reply) {
+            g_variant_get (reply, "(&s)", &id);
+            /* A read started before the latest selection was acknowledged can
+             * still return the previous method. Keep cycling from the request. */
+            if (r->selection == self->selection)
+                g_clear_pointer (&self->requested, g_free);
+        }
         if (g_strcmp0 (id, self->active) != 0) {
             g_free (self->active);
             self->active = g_strdup (id);
@@ -129,14 +141,16 @@ static void reply_ready (GObject *source, GAsyncResult *result, gpointer data)
         self->listing = FALSE;
         if (reply) {
             g_autoptr(GVariant) items = g_variant_get_child_value (reply, 4);
+            if (self->group_items && g_variant_equal (self->group_items, items))
+                goto done;
+            g_clear_pointer (&self->group_items, g_variant_unref);
+            self->group_items = g_variant_ref (items);
             g_ptr_array_set_size (self->methods, 0);
             for (gsize i = 0; i < g_variant_n_children (items); i++) {
                 g_autoptr(GVariant) item = g_variant_get_child_value (items, i);
                 g_ptr_array_add (self->methods, method_new (item));
             }
             g_signal_emit (self, changed, 0, TRUE);
-        } else {
-            self->need_list = TRUE;
         }
     }
 
@@ -154,7 +168,7 @@ static void call (XkbKeyboard *self, Operation op, const gchar *method,
     g_weak_ref_init (&r->model, self);
     r->generation = g_object_ref (self->cancel);
     r->operation = op;
-    r->selection = self->selection;
+    r->selection = op == READ_CURRENT ? self->acknowledged_selection : self->selection;
     g_dbus_connection_call (self->bus, self->owner, OBJECT, CONTROLLER, method, args,
                             type, G_DBUS_CALL_FLAGS_NO_AUTO_START, 2000,
                             self->cancel, reply_ready, r);
@@ -163,9 +177,12 @@ static void call (XkbKeyboard *self, Operation op, const gchar *method,
 static gboolean refresh (gpointer data)
 {
     XkbKeyboard *self = data;
-    if (self->need_list && !self->listing) {
+    gint64 now = g_get_monotonic_time ();
+    /* Fcitx can edit a group without emitting the signal or changing the active method. */
+    if (!self->listing && (self->need_list || now >= self->next_group_refresh)) {
         self->need_list = FALSE;
         self->listing = TRUE;
+        self->next_group_refresh = now + GROUP_REFRESH_INTERVAL;
         call (self, READ_GROUP, "FullInputMethodGroupInfo", g_variant_new ("(s)", ""),
               G_VARIANT_TYPE (GROUP_REPLY));
     }
@@ -196,6 +213,7 @@ static void disconnect_owner (XkbKeyboard *self)
     g_clear_pointer (&self->owner, g_free);
     g_clear_pointer (&self->active, g_free);
     g_clear_pointer (&self->requested, g_free);
+    g_clear_pointer (&self->group_items, g_variant_unref);
     g_ptr_array_set_size (self->methods, 0);
 }
 

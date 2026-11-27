@@ -95,6 +95,47 @@ xdotool key Home Down Down Return
 wait_for method_is hangul
 xdotool mousemove 18 14 click 4
 wait_for method_is keyboard-us
+if command -v emacs >/dev/null && command -v xfce4-terminal >/dev/null; then
+    xdotool windowactivate --sync "$window" key super+space
+    wait_for method_is keyboard-ru
+    emacs -Q --name PolicyEmacs --eval '(setq inhibit-startup-screen t)' \
+        "$HOME/emacs-input.txt" >"$HOME/emacs.log" 2>&1 &
+    emacs_pid=$!
+    emacs_window() { xdotool search --onlyvisible --class Emacs 2>/dev/null | tail -1 | grep .; }
+    wait_for emacs_window >/dev/null
+    editor=$(emacs_window)
+    xdotool windowactivate --sync "$editor"
+    wait_for method_is keyboard-us
+    xdotool key super+space
+    wait_for method_is keyboard-us
+    # The same public controller command used by the panel must be rejected.
+    fcitx5-remote -s hangul
+    wait_for method_is keyboard-us
+    xdotool key a ctrl+x ctrl+s
+    editor_saved() { [[ $(cat "$HOME/emacs-input.txt") == 'a' ]]; }
+    wait_for editor_saved
+    xdotool windowactivate --sync "$window"
+    wait_for method_is keyboard-ru
+    xfce4-terminal --disable-server --title=PolicyTerminal >"$HOME/terminal.log" 2>&1 &
+    terminal_pid=$!
+    terminal_window() { xdotool search --onlyvisible --name '^PolicyTerminal$' 2>/dev/null | tail -1 | grep .; }
+    wait_for terminal_window >/dev/null
+    terminal=$(terminal_window)
+    xdotool windowactivate --sync "$terminal"
+    wait_for method_is keyboard-ru
+    xdotool key super+space
+    wait_for method_is hangul
+    xdotool windowactivate --sync "$editor"
+    wait_for method_is keyboard-us
+    xdotool windowactivate --sync "$window"
+    wait_for method_is hangul
+    xdotool key super+space
+    wait_for method_is keyboard-us
+    kill "$emacs_pid" "$terminal_pid"
+    wait "$emacs_pid" || true
+    wait "$terminal_pid" || true
+    echo 'Passed: graphical Emacs fixed EN, terminal shared RU/KO, common language preserved'
+fi
 if [[ -n ${BRAVE_TEST_BINARY:-} ]]; then
     xdotool windowactivate --sync "$window" key super+space
     wait_for method_is keyboard-ru

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Session setup, conservative rollback and diagnostics; no background daemon."""
 import argparse
+from collections import Counter
 import configparser
 import contextlib
 import fcntl
@@ -14,14 +15,23 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 GROUP = "Xfce XKB Hangul"
 ROOT = "__root__"
 BEGIN = "# BEGIN xfce-xkb-hangul\n"
 END = "# END xfce-xkb-hangul\n"
 ENV_BLOCK = (BEGIN + "export GTK_IM_MODULE=fcitx\nexport QT_IM_MODULE=fcitx\n"
              "export XMODIFIERS=@im=fcitx\n" + END)
-REQUIRED_ADDONS = {"keyboard", "hangul", "xcb", "xim", "dbus", "dbusfrontend"}
+REQUIRED_ADDONS = {"keyboard", "hangul", "xcb", "xim", "dbus", "dbusfrontend", "xfce-input-policy"}
+CONFLICTING_HOTKEYS = ("EnumerateGroupForwardKeys", "TriggerKeys", "AltTriggerKeys",
+                       "ActivateKeys", "DeactivateKeys", "EnumerateBackwardKeys",
+                       "EnumerateGroupBackwardKeys", "TogglePreedit")
+MANAGED_LISTS = {"Hotkey": ("EnumerateForwardKeys", *CONFLICTING_HOTKEYS),
+                 "Behavior": ("EnabledAddons", "DisabledAddons")}
+INPUT_MODULE_ASSIGNMENT = re.compile(
+    r"^[ \t]*(?:export[ \t]+)?(?:GTK_IM_MODULE|QT_IM_MODULE|XMODIFIERS)=", re.M)
+SESSION_LAUNCH = re.compile(
+    r"^[ \t]*(?:exec|return|(?:[^ \t\n]*/)?(?:startxfce4|xfce4-session))(?=[ \t\n]|$)", re.M)
 PANEL_MODULE = "fcitx-indicator"
 CONTROLLER = ["gdbus", "call", "--session", "--dest", "org.fcitx.Fcitx5",
               "--object-path", "/controller", "--method"]
@@ -97,15 +107,13 @@ def config_document(text):
     document = ini(text)
     set_list(document, "Hotkey", "EnumerateForwardKeys", ["Super+space"])
     # The Fcitx default for forward GROUP switching is the same key.
-    for name in ("EnumerateGroupForwardKeys", "TriggerKeys", "AltTriggerKeys",
-                 "ActivateKeys", "DeactivateKeys", "EnumerateBackwardKeys",
-                 "EnumerateGroupBackwardKeys", "TogglePreedit"):
+    for name in CONFLICTING_HOTKEYS:
         keys = get_list(document, "Hotkey", name)
         remaining = [key for key in keys if key.lower() != "super+space"]
         if remaining != keys or (name == "EnumerateGroupForwardKeys" and not keys):
             set_list(document, "Hotkey", name, remaining)
     document["Hotkey"]["EnumerateSkipFirst"] = "False"
-    document.setdefault("Behavior", {}).update({"ShareInputState": "All", "ActiveByDefault": "False",
+    document.setdefault("Behavior", {}).update({"ShareInputState": "No", "ActiveByDefault": "False",
                                                 "resetStateWhenFocusIn": "No"})
     disabled = set(get_list(document, "Behavior", "DisabledAddons"))
     enabled = set(get_list(document, "Behavior", "EnabledAddons"))
@@ -138,28 +146,95 @@ def profile_document(text):
     return document
 
 
-def prepend_block(text):
+def install_environment(text, *, sourced=False):
     text = text or ""
     if BEGIN in text:
         if ENV_BLOCK not in text:
             raise RuntimeError("The managed environment block was edited; refusing to overwrite it")
-        return text
+        text = text.replace(ENV_BLOCK, "", 1)
+    assignments = list(INPUT_MODULE_ASSIGNMENT.finditer(text))
+    if assignments:
+        # Apply the exports after the user's existing settings, but before a
+        # session launch that may never return to this script.
+        end = assignments[-1].end()
+        positions = [launch.start() for launch in SESSION_LAUNCH.finditer(text, end)]
+        line_end = text.find("\n", end)
+        if sourced and not positions:
+            positions.append(len(text))
+        positions.append(len(text) if line_end < 0 else line_end + 1)
+        for position in positions:
+            prefix = text[:position]
+            syntax = subprocess.run(["/bin/sh", "-n"], input=prefix, text=True, capture_output=True)
+            if syntax.returncode == 0 and not syntax.stderr and not prefix.endswith("\\\n"):
+                separator = "" if prefix.endswith("\n") else "\n"
+                return prefix + separator + ENV_BLOCK + text[position:]
     if text.startswith("#!"):
-        first, separator, rest = text.partition("\n")
+        first, _, rest = text.partition("\n")
         return first + "\n" + ENV_BLOCK + rest
     return ENV_BLOCK + text
 
 
+def restore_lists(old, ours, live):
+    """Undo changes to Fcitx's numbered vectors by value, then renumber them."""
+    handled, conflicts = set(), []
+    for parent, names in MANAGED_LISTS.items():
+        for name in names:
+            path = f"{parent}/{name}"
+
+            original, managed, current = ((doc.get(parent, {}).get(name), doc.get(path))
+                                          for doc in (old, ours, live))
+            if original == managed:
+                continue
+            handled.update({(parent, name), (path, None)})
+            if current == original:
+                continue
+            if current == managed:
+                scalar, items = original
+                live.get(parent, {}).pop(name, None)
+                live.pop(path, None)
+                if scalar is not None:
+                    live.setdefault(parent, {})[name] = scalar
+                if items is not None:
+                    live[path] = items.copy()
+                continue
+            values = get_list(live, parent, name)
+            if not values:
+                conflicts.append(path)
+                continue
+            old_values = get_list(old, parent, name)
+            before = Counter(old_values)
+            after = Counter(get_list(ours, parent, name))
+            added = after - before
+            kept = []
+            for value in values:
+                if added[value]:
+                    added[value] -= 1
+                else:
+                    kept.append(value)
+            removed = before - (after | Counter(kept))
+            restored = []
+            for value in old_values:
+                if removed[value]:
+                    restored.append(value)
+                    removed[value] -= 1
+            set_list(live, parent, name, restored + kept)
+    return handled, conflicts
+
+
 def restore_ini(before, after, current):
     """Three-way merge: restore only values that still equal our last write."""
+    if current is None:
+        return None, ["file removed"] if before is not None else []
     old, ours, live = ini(before), ini(after), ini(current)
     if live == ours:
         return before, []
-    conflicts = []
+    handled, conflicts = restore_lists(old, ours, live)
     for section in set(old) | set(ours):
+        if (section, None) in handled:
+            continue
         a, b = old.get(section, {}), ours.get(section, {})
         for key in set(a) | set(b):
-            if a.get(key) == b.get(key):
+            if (section, key) in handled or a.get(key) == b.get(key):
                 continue
             target = live.setdefault(section, {})
             if target.get(key) != b.get(key):
@@ -190,6 +265,8 @@ def profile_groups(document):
 def restore_profile(before, after, current):
     # Fcitx saves groups using its own iteration order, renumbering Groups/N.
     # Group identity is its Name; numeric on-disk indices are not stable.
+    if current is None:
+        return None, ["file removed"] if before is not None else []
     old, ours, live = ini(before), ini(after), ini(current)
     a, b, c = (profile_groups(document) for document in (old, ours, live))
     conflicts = []
@@ -238,6 +315,16 @@ class Setup:
         self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
         atomic(self.journal_path, json.dumps(self.journal, ensure_ascii=False, indent=2) + "\n")
 
+    def recover_pending_file(self):
+        pending = self.journal.get("pending_file")
+        if pending is None:
+            return
+        path = Path(pending["path"])
+        if read(path) != pending["previous"]:
+            self.journal["files"][str(path)] = pending["entry"]
+        del self.journal["pending_file"]
+        self.save()
+
     @contextlib.contextmanager
     def lock(self):
         self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -247,9 +334,11 @@ class Setup:
             except BlockingIOError as error:
                 raise RuntimeError("Another setup/restore is running") from error
             self.journal = json.loads(read(self.journal_path) or '{"files": {}, "panel": {}}')
+            self.recover_pending_file()
             yield
 
     def write(self, path, content, kind="file", mode=0o600):
+        self.recover_pending_file()
         current = read(path)
         if current == content:
             return
@@ -257,12 +346,12 @@ class Setup:
         entry = self.journal["files"].get(key)
         if entry is None:
             entry = {"before": current, "after": content, "kind": kind}
-            self.journal["files"][key] = entry
         else:
+            entry = entry.copy()
             if current != entry["after"]:
                 # Updates may reapply required settings. Retain the user's later
                 # changes as the new rollback baseline, not just the first backup.
-                entry.setdefault("history", []).append(current)
+                entry["history"] = [*entry.get("history", []), current]
                 if entry["kind"] == "ini":
                     entry["before"], _ = restore_ini(entry["before"], entry["after"], current)
                 elif entry["kind"] == "profile":
@@ -270,11 +359,17 @@ class Setup:
                 elif entry["kind"] == "file":
                     entry["before"] = current
             entry["after"] = content
-        # Persist the undo operation before the mutation (crash recovery).
+        # Keep the committed record until the new contents are on disk. The
+        # pending record also covers interruption before the final journal write.
+        self.journal["pending_file"] = {"path": key, "previous": current, "entry": entry}
         self.save()
         atomic(path, content, mode=mode)
+        self.journal["files"][key] = entry
+        del self.journal["pending_file"]
+        self.save()
 
     def configure(self, executable, system_xinitrc="/etc/xdg/xfce4/xinitrc"):
+        self.recover_pending_file()
         if self.journal.get("active") is False:
             # A new installation starts a new baseline after a previous restore.
             archive = self.state / f"changes-{time.time_ns()}.json"
@@ -301,14 +396,15 @@ class Setup:
         existing = read(path)
         if existing is None:
             existing = f'#!/bin/sh\nexec /bin/sh "{system_xinitrc}" "$@"\n'
-            self.write(path, prepend_block(existing), mode=0o700)
+            self.write(path, install_environment(existing), mode=0o700)
         else:
-            self.write(path, prepend_block(existing), "block")
+            self.write(path, install_environment(existing), "block")
         # Display managers commonly read .xprofile. Existing startx scripts can
-        # bypass startxfce4, so put the same idempotent exports before their exec.
-        self.write(self.home / ".xprofile", prepend_block(read(self.home / ".xprofile")), "block")
+        # bypass startxfce4, so configure their environment as well.
+        path = self.home / ".xprofile"
+        self.write(path, install_environment(read(path), sourced=True), "block")
         if (self.home / ".xinitrc").exists():
-            self.write(self.home / ".xinitrc", prepend_block(read(self.home / ".xinitrc")), "block")
+            self.write(self.home / ".xinitrc", install_environment(read(self.home / ".xinitrc")), "block")
         # Same filename masks the distribution's fcitx5 autostart entry.
         self.write(self.config / "autostart/org.fcitx.Fcitx5.desktop",
                    "[Desktop Entry]\nType=Application\nName=Fcitx 5\n"
@@ -380,6 +476,16 @@ class Setup:
                 if live == entry["before"]:
                     continue
                 if live == entry["after"]:
+                    added_plugin = (re.fullmatch(r"/plugins/plugin-(\d+)", prop)
+                                    if ch == channel and live == [PANEL_MODULE] and entry["before"] is None
+                                    else None)
+                    if added_plugin:
+                        for panel_list in props:
+                            if re.fullmatch(r"/panels/panel-\d+/plugin-ids", panel_list):
+                                ids = values(panel_list, channel)
+                                if ids and added_plugin[1] in ids:
+                                    keep = [item for item in ids if item != added_plugin[1]]
+                                    put(panel_list, channel, ids, keep or None, "int[]")
                     put(prop, ch, live, entry["before"], kind)
                 elif live is not None and kind.endswith("[]"):
                     added = set(entry["after"] or []) - set(entry["before"] or [])
@@ -435,6 +541,7 @@ class Setup:
                 change(prop, values(prop, shortcuts), None, "string", shortcuts)
 
     def restore(self):
+        self.recover_pending_file()
         conflicts = []
         for name, entry in reversed(list(self.journal["files"].items())):
             path = Path(name)
@@ -442,20 +549,23 @@ class Setup:
             before, after = entry["before"], entry["after"]
             if current == before:
                 continue
-            if entry["kind"] == "profile":
+            if entry["kind"] == "block" and current and ENV_BLOCK in current:
+                result = current.replace(ENV_BLOCK, "", 1)
+                if (not result and before is None or
+                        current == after and result == (before or "") + "\n"):
+                    result = before
+            elif current == after:
+                result = before
+            elif entry["kind"] == "profile":
                 result, changed = restore_profile(before, after, current)
                 conflicts.extend(f"{name}: {key}" for key in changed)
             elif entry["kind"] == "ini":
                 result, changed = restore_ini(before, after, current)
                 conflicts.extend(f"{name}: {key}" for key in changed)
-            elif entry["kind"] == "block" and current and ENV_BLOCK in current:
-                result = current.replace(ENV_BLOCK, "", 1)
-                if before is None and not result:
-                    result = None
-            elif current == after:
-                result = before
             else:
                 conflicts.append(name)
+                continue
+            if result == current:
                 continue
             if result is None:
                 path.unlink(missing_ok=True)
@@ -498,7 +608,8 @@ def preflight():
         raise RuntimeError(f"Fcitx5 >= 5.1.12 required, found: {version.strip()}")
     data_dirs = [Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")]
     data_dirs += [Path(p) for p in os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":") if p]
-    for relative in ("fcitx5/addon/hangul.conf", "xfce4/panel/plugins/fcitx-indicator.desktop"):
+    for relative in ("fcitx5/addon/hangul.conf", "fcitx5/addon/xfce-input-policy.conf",
+                     "xfce4/panel/plugins/fcitx-indicator.desktop"):
         if not any((directory / relative).is_file() for directory in data_dirs):
             raise RuntimeError(f"Missing installed file: {relative}")
     if run(["pgrep", "-u", str(os.getuid()), "-f", "[x]fce-hangul-bridge"], check=False).returncode == 0:
@@ -527,7 +638,7 @@ def doctor(pid=None):
         report(environment.get(key) == expected, f"{key}={environment.get(key, '(unset)')}")
     try:
         preflight()
-        report(True, "Fcitx5, Hangul and panel module metadata")
+        report(True, "Fcitx5, Hangul, input policy and panel module metadata")
     except RuntimeError as error:
         report(False, str(error))
     state = run(CONTROLLER + ["org.fcitx.Fcitx.Controller1.CurrentInputMethod"], check=False)
@@ -535,6 +646,13 @@ def doctor(pid=None):
     members = run(CONTROLLER + ["org.fcitx.Fcitx.Controller1.FullInputMethodGroupInfo", ""], check=False)
     report(members.returncode == 0 and all(f"'{im}'" in members.stdout for im in
            ("keyboard-us", "keyboard-ru", "hangul")), "English, Russian and Hangul in the active group")
+    config_path = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "fcitx5/config"
+    configuration = ini(read(config_path))
+    report(configuration.get("Behavior", {}).get("ShareInputState") == "No",
+           "ShareInputState=No (sharing is managed by the input policy addon)")
+    report("xfce-input-policy" in get_list(configuration, "Behavior", "EnabledAddons") and
+           "xfce-input-policy" not in get_list(configuration, "Behavior", "DisabledAddons"),
+           "Input policy addon enabled in configuration (restart Fcitx5 after setup)")
     return 1 if failed else 0
 
 

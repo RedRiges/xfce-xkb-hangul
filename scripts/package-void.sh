@@ -13,6 +13,11 @@ if [[ ! -f "$stage_dir/usr/lib/xfce4/panel/plugins/libfcitx-indicator.so" ||
     echo 'Missing panel module, metadata or command. Configure with BUILD_PANEL=ON, prefix=/usr and libdir=lib.' >&2
     exit 1
 fi
+if [[ ! -f "$stage_dir/usr/lib/fcitx5/libxfce-input-policy.so" ||
+      ! -f "$stage_dir/usr/share/fcitx5/addon/xfce-input-policy.conf" ]]; then
+    echo 'Missing input policy addon or metadata. Configure with BUILD_INPUT_POLICY=ON.' >&2
+    exit 1
+fi
 package_arch=$(xbps-uhelper arch)
 cd "$project_dir/dist"
 xbps-create -A "$package_arch" -n "$pkgname-${version}_${revision}" \

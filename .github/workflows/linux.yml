@@ -17,7 +17,7 @@ jobs:
           xbps-install -y --repository="$PWD/dist" xfce-xkb-hangul
       - name: X11 input and panel smoke test
         run: |
-          xbps-install -y xorg-server-xvfb xauth xdotool mousepad xfce4-settings xfwm4 xwininfo xfce4-session xfce4-xkb-plugin
+          xbps-install -y xorg-server-xvfb xauth xdotool mousepad xfce4-settings xfwm4 xwininfo xfce4-session xfce4-xkb-plugin emacs-gtk3 xfce4-terminal
           dbus-uuidgen --ensure
           useradd -m tester
           runuser -u tester -- env HOME=/home/tester bash tests/desktop-smoke.sh
