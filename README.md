@@ -21,22 +21,30 @@ Emacs внутри терминала следует общему языку т�
 
 ## Установка готового пакета
 
-Команды ниже относятся к опубликованной 0.2.0, в которой нового аддона ещё нет.
-Для 0.3.1 используйте архив `void-x86_64` из успешного запуска
-[GitHub Actions](https://github.com/RedRiges/xfce-xkb-hangul/actions/workflows/linux.yml)
-на `master` или сборку из исходников. Архив содержит пакеты и индекс локального
-репозитория XBPS; укажите распакованный каталог в `--repository`.
-
-Для Void с glibc на обычном 64-разрядном ПК распакуйте архив локального репозитория и установите пакет:
+Готовый пакет [релиза 0.3.1](https://github.com/RedRiges/xfce-xkb-hangul/releases/tag/v0.3.1)
+предназначен для Void Linux **x86_64 с glibc**. Архив содержит пакет и индекс
+локального репозитория XBPS. Выполняйте команды по очереди:
 
 ```sh
-tar -xzf xfce-xkb-hangul-0.2.0-void-x86_64.tar.gz
-sudo xbps-install --repository="$PWD/xfce-xkb-hangul-0.2.0-void-x86_64" xfce-xkb-hangul
+curl -fLO https://github.com/RedRiges/xfce-xkb-hangul/releases/download/v0.3.1/xfce-xkb-hangul-0.3.1-void-x86_64.tar.gz
 ```
 
-Для ARM64 замените `x86_64` на `aarch64`. Для Void с musl соберите пакет из исходников.
-При обновлении установленной версии добавьте `-u` к команде `xbps-install`.
+```sh
+tar -xzf xfce-xkb-hangul-0.3.1-void-x86_64.tar.gz
+```
+
+```sh
+sudo xbps-install --repository="$PWD/xfce-xkb-hangul-0.3.1-void-x86_64" xfce-xkb-hangul
+```
+
+При обновлении с 0.2.0 или 0.3.0 вместо последней команды выполните:
+
+```sh
+sudo xbps-install -u --repository="$PWD/xfce-xkb-hangul-0.3.1-void-x86_64" xfce-xkb-hangul
+```
+
 Затем выполните настройку пользователя ниже.
+Для ARM64 и Void с musl требуется сборка из исходников.
 
 ## Сборка из исходников через XBPS
 
