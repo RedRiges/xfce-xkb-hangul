@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/xfce-xkb-hangul"
+DUPLICATE_PROFILE = (Path(__file__).parent / "fixtures/duplicate-profile.ini").read_text()
 loader = importlib.machinery.SourceFileLoader("setup_xh", str(SCRIPT))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 xh = importlib.util.module_from_spec(spec)
@@ -124,6 +125,84 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(document["Groups/1"]["Name"], xh.GROUP)
         self.assertEqual(document["GroupOrder"], {"0": xh.GROUP, "1": "Personal"})
         self.assertEqual(document, xh.profile_document(xh.dump(document)))
+
+    def test_repair_quoted_duplicate_groups(self):
+        document = xh.profile_document(DUPLICATE_PROFILE)
+        self.assertEqual(document["GroupOrder"],
+                         {"0": xh.GROUP, "1": "Группа 2", "2": "Группа 1"})
+        self.assertEqual([document[f"Groups/{i}"]["Name"] for i in range(3)],
+                         ["Группа 1", "Группа 2", xh.GROUP])
+        self.assertNotIn("Groups/3", document)
+        self.assertEqual(document["Groups/1/Items/1"], {"Name": "hangul", "Layout": "us"})
+        self.assertEqual([document[f"Groups/2/Items/{i}"]["Name"] for i in range(3)],
+                         ["keyboard-us", "keyboard-ru", "hangul"])
+        saved = xh.profile_dump(document)
+        self.assertIn('Name="Xfce XKB Hangul"', saved)
+        self.assertEqual(xh.profile_document(saved), document)
+
+    def test_profile_escaping_preserves_names_and_desktop_format(self):
+        name = ' Личная "группа" \\ EN\tRU\nKO\r\f\v '
+        original = {xh.ROOT: {}, "Groups/0": {"Name": name, "Default Layout": "us"},
+                    "GroupOrder": {"0": name}}
+        text = xh.profile_dump(original)
+        self.assertEqual(xh.profile_ini(text), original)
+        self.assertEqual(xh.profile_ini('[Groups/0]\nName="a\\qb"\n')["Groups/0"]["Name"], "aqb")
+        after = xh.profile_dump(xh.profile_document(text))
+        self.assertEqual(xh.restore_profile(text, after, after), (text, []))
+        desktop = '[Desktop Entry]\nExec="/usr/bin/example" --arg\n'
+        self.assertEqual(xh.ini(xh.dump(xh.ini(desktop))), xh.ini(desktop))
+
+    def test_repeat_setup_after_fcitx_quotes_and_renumbers_profile(self):
+        path = self.setup.config / "fcitx5/profile"
+        original = '[Groups/0]\nName="Личная группа"\nDefault Layout=ru\n[GroupOrder]\n0="Личная группа"\n'
+        xh.atomic(path, original)
+        self.configure()
+        document = xh.profile_ini(path.read_text())
+        groups = xh.profile_groups(document)
+        # Fcitx writes its unordered map in a different order and saves the
+        # last non-first method. Subsequent setup must find the same group.
+        groups = {xh.GROUP: groups[xh.GROUP], "Личная группа": groups["Личная группа"]}
+        groups[xh.GROUP][""]["DefaultIM"] = "keyboard-ru"
+        xh.atomic(path, xh.profile_dump(xh.rebuild_profile(document, groups, xh.profile_order(document))))
+        self.configure()
+        self.configure()
+        self.assertEqual(set(xh.profile_groups(xh.profile_ini(path.read_text()))), set(groups))
+        self.assertEqual(self.setup.restore(), [])
+        self.assertEqual(path.read_text(), original)
+
+    def test_upgrade_old_journal_with_quoted_and_merged_duplicates(self):
+        path = self.setup.config / "fcitx5/profile"
+        document = xh.profile_ini(DUPLICATE_PROFILE)
+        groups = xh.profile_groups(document)
+        personal = {name: group for name, group in groups.items() if name != xh.GROUP}
+        original = xh.profile_dump(xh.rebuild_profile(document, personal, ["Группа 2", "Группа 1"]))
+        merged = xh.rebuild_profile(document, groups, xh.profile_order(document))
+        merged["Groups/2"]["DefaultIM"] = "keyboard-ru"
+        for i in range(3):
+            merged[f"Groups/2/Items/{i + 3}"] = merged[f"Groups/2/Items/{i}"].copy()
+        for live in (DUPLICATE_PROFILE, xh.profile_dump(merged)):
+            with self.subTest(merged=live != DUPLICATE_PROFILE):
+                xh.atomic(path, original)
+                # Simulate a 0.3.0 journal and the subsequent Fcitx save on exit.
+                self.setup = xh.Setup(self.home, self.home / "config", self.home / "state")
+                self.setup.journal = {"files": {}, "panel": {}, "active": True, "version": "0.3.0"}
+                self.setup.write(path, DUPLICATE_PROFILE, "profile")
+                xh.atomic(path, live)
+                self.configure()
+                repaired = xh.profile_ini(path.read_text())
+                self.assertNotIn("Groups/3", repaired)
+                self.assertNotIn("Groups/2/Items/3", repaired)
+                self.assertEqual(self.setup.restore(), [])
+                self.assertEqual(path.read_text(), original)
+
+    def test_conflicting_duplicate_group_is_preserved(self):
+        text = DUPLICATE_PROFILE.replace('[Groups/3/Items/2]\nLayout=\nName=hangul',
+                                         '[Groups/3/Items/2]\nLayout=\nName=keyboard-de')
+        path = self.setup.config / "fcitx5/profile"
+        xh.atomic(path, text)
+        with self.assertRaisesRegex(RuntimeError, "Conflicting duplicate profile group"):
+            self.configure()
+        self.assertEqual(path.read_text(), text)
 
     def test_fcitx_owns_super_space(self):
         document = xh.config_document("[Behavior/DisabledAddons]\n0=hangul\n1=custom\n[Hotkey/TriggerKeys]\n0=Super+space\n1=Control+space\n")

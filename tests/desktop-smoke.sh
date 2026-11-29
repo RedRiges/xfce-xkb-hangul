@@ -26,6 +26,17 @@ if [[ ${1:-} != --session ]]; then
 fi
 export XDG_CONFIG_HOME="$HOME/.config" XDG_STATE_HOME="$HOME/.local/state"
 export XDG_CURRENT_DESKTOP=XFCE XDG_SESSION_TYPE=x11
+wait_for() {
+    for ((i=0; i<100; i++)); do "$@" && return 0; sleep .1; done
+    echo "Timed out: $*" >&2
+    return 1
+}
+controller=(gdbus call --session --dest org.fcitx.Fcitx5 --object-path /controller --method)
+group_has_methods() {
+    local reply
+    reply=$("${controller[@]}" org.fcitx.Fcitx.Controller1.InputMethodGroupInfo 'Xfce XKB Hangul') || return 1
+    python3 -c 'import ast, sys; sys.exit([v[0] for v in ast.literal_eval(sys.argv[1])[1]] != sys.argv[2:])' "$reply" "$@"
+}
 panel=(xfconf-query -c xfce4-panel)
 "${panel[@]}" -n -p /configver -t int -s 2
 "${panel[@]}" -n -a -p /panels -t int -s 1
@@ -40,6 +51,13 @@ xfconf-query -c keyboard-layout -n -p /Default/XkbOptions/Group -t string -s grp
 xfce4-panel >"$HOME/initial-panel.log" 2>&1 &
 old_panel=$!
 sleep 1
+# Reproduce the 0.3.0 profile from the bug report, including Fcitx's merging
+# of quoted/unquoted duplicate names when setup stops the running daemon.
+mkdir -p "$XDG_CONFIG_HOME/fcitx5"
+cp "$(dirname -- "$0")/fixtures/duplicate-profile.ini" "$XDG_CONFIG_HOME/fcitx5/profile"
+fcitx5 -d >"$HOME/broken-profile.log" 2>&1
+wait_for group_has_methods keyboard-us keyboard-ru hangul keyboard-us keyboard-ru hangul
+echo 'Reproduced: duplicate profile names load six methods'
 xfce-xkb-hangul setup
 xfce4-panel -q
 wait "$old_panel"
@@ -48,6 +66,20 @@ wait "$old_panel"
 [[ $("${panel[@]}" -p /plugins/plugin-7/display-scale) == 67 ]]
 source "$HOME/.xprofile"
 xfce-xkb-hangul session
+wait_for group_has_methods keyboard-us keyboard-ru hangul
+# A second setup must survive the real daemon quoting and renumbering groups.
+xfce-xkb-hangul setup
+xfce-xkb-hangul session
+wait_for group_has_methods keyboard-us keyboard-ru hangul
+python3 - "$XDG_CONFIG_HOME/fcitx5/profile" <<'PROFILE'
+import configparser
+import sys
+p = configparser.ConfigParser(interpolation=None)
+p.read(sys.argv[1])
+names = [p[s]['Name'].strip('"') for s in p.sections() if s.count('/') == 1 and s.startswith('Groups/')]
+assert sorted(names) == ['Xfce XKB Hangul', 'Группа 1', 'Группа 2'], names
+PROFILE
+echo 'Passed: repair and repeated setup retain three methods and both personal groups'
 xfwm4 --compositor=off >"$HOME/wm.log" 2>&1 &
 wm=$!
 xfce4-panel >"$HOME/panel.log" 2>&1 &
@@ -56,11 +88,6 @@ touch "$HOME/input.txt"
 mousepad --disable-server "$HOME/input.txt" >"$HOME/app.log" 2>&1 &
 app=$!
 trap 'r=$?; if [[ $r != 0 ]]; then cat "$HOME"/{panel,app,wm}.log; od -tx1 "$HOME/input.txt"; cat "$HOME/input.txt"; xwininfo -root -tree | head -80; fi; kill "$app" "$panel_pid" "$wm" 2>/dev/null || true; exit "$r"' EXIT
-wait_for() {
-    for ((i=0; i<100; i++)); do "$@" && return 0; sleep .1; done
-    echo "Timed out: $*" >&2
-    return 1
-}
 app_window() { xdotool search --onlyvisible --class mousepad 2>/dev/null | tail -1 | grep .; }
 wait_for app_window >/dev/null
 window=$(app_window)
@@ -123,6 +150,11 @@ if command -v emacs >/dev/null && command -v xfce4-terminal >/dev/null; then
     terminal=$(terminal_window)
     xdotool windowactivate --sync "$terminal"
     wait_for method_is keyboard-ru
+    # Repeat complete cycles: the reported bug skipped EN after the first KO.
+    for expected in hangul keyboard-us keyboard-ru hangul keyboard-us keyboard-ru; do
+        xdotool key super+space
+        wait_for method_is "$expected"
+    done
     xdotool key super+space
     wait_for method_is hangul
     xdotool windowactivate --sync "$editor"
@@ -134,7 +166,7 @@ if command -v emacs >/dev/null && command -v xfce4-terminal >/dev/null; then
     kill "$emacs_pid" "$terminal_pid"
     wait "$emacs_pid" || true
     wait "$terminal_pid" || true
-    echo 'Passed: graphical Emacs fixed EN, terminal shared RU/KO, common language preserved'
+    echo 'Passed: graphical Emacs fixed EN, terminal cycles EN/RU/KO twice, common language preserved'
 fi
 if [[ -n ${BRAVE_TEST_BINARY:-} ]]; then
     xdotool windowactivate --sync "$window" key super+space

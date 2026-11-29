@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 GROUP = "Xfce XKB Hangul"
 ROOT = "__root__"
 BEGIN = "# BEGIN xfce-xkb-hangul\n"
@@ -86,6 +86,61 @@ def dump(document):
     return "".join(output).lstrip("\n")
 
 
+def profile_ini(text):
+    # Fcitx's INI values use stringutils::unescapeForValue, unlike .desktop
+    # files. In particular, quotes around a group name are not part of its name.
+    escapes = {"n": "\n", "f": "\f", "r": "\r", "t": "\t", "v": "\v"}
+
+    def decode(value):
+        if len(value) < 2 or not (value.startswith('"') and value.endswith('"')):
+            return value
+        result, escaped = [], False
+        for char in value[1:-1]:
+            if escaped:
+                result.append(escapes.get(char, char))
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                raise RuntimeError(f"Invalid quoted Fcitx profile value: {value}")
+            else:
+                result.append(char)
+        if escaped:
+            raise RuntimeError(f"Invalid quoted Fcitx profile value: {value}")
+        return "".join(result)
+
+    return {section: {key: decode(value) for key, value in values.items()}
+            for section, values in ini(text).items()}
+
+
+def profile_dump(document):
+    escapes = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\f": "\\f",
+               "\r": "\\r", "\t": "\\t", "\v": "\\v"}
+
+    def encode(value):
+        if not any(char in escapes or char == " " for char in value):
+            return value
+        return '"' + "".join(escapes.get(char, char) for char in value) + '"'
+
+    return dump({section: {key: encode(value) for key, value in values.items()}
+                 for section, values in document.items()})
+
+
+def profile_order(document):
+    return list(dict.fromkeys(value for key, value in
+                sorted(document.get("GroupOrder", {}).items(), key=lambda item: int(item[0])) if value))
+
+
+def rebuild_profile(document, groups, order):
+    result = {section: values for section, values in document.items()
+              if not re.match(r"Groups/\d+(?:/|$)", section) and section != "GroupOrder"}
+    for index, sections in enumerate(groups.values()):
+        for suffix, values in sections.items():
+            result[f"Groups/{index}{suffix}"] = values
+    result["GroupOrder"] = {str(n): name for n, name in enumerate(order)}
+    return result
+
+
 def set_list(document, parent, name, values):
     path = f"{parent}/{name}"
     document.setdefault(parent, {}).pop(name, None)
@@ -123,27 +178,14 @@ def config_document(text):
 
 
 def profile_document(text):
-    document = ini(text)
-    groups = [(int(match[1]), values.get("Name", "")) for section, values in document.items()
-              if (match := re.fullmatch(r"Groups/(\d+)", section))]
-    own = [number for number, name in groups if name == GROUP]
-    if len(own) > 1:
-        raise RuntimeError("Several managed groups exist; restore the profile backup first")
-    index = own[0] if own else max((number for number, _ in groups), default=-1) + 1
-    section = f"Groups/{index}"
-    for name in list(document):
-        if name == section or name.startswith(section + "/"):
-            del document[name]
-    document[section] = {"Name": GROUP, "Default Layout": "us", "DefaultIM": "hangul"}
+    document = profile_ini(text)
+    groups = profile_groups(document)
+    groups[GROUP] = {"": {"Name": GROUP, "Default Layout": "us", "DefaultIM": "hangul"}}
     for n, method in enumerate(("keyboard-us", "keyboard-ru", "hangul")):
-        document[f"{section}/Items/{n}"] = {"Name": method, "Layout": ""}
-    order = [name for _, name in sorted(document.get("GroupOrder", {}).items(),
-                                       key=lambda item: int(item[0])) if name and name != GROUP]
-    for _, name in groups:
-        if name and name != GROUP and name not in order:
-            order.append(name)
-    document["GroupOrder"] = {str(n): name for n, name in enumerate([GROUP] + order)}
-    return document
+        groups[GROUP][f"/Items/{n}"] = {"Name": method, "Layout": ""}
+    order = [name for name in profile_order(document) if name in groups and name != GROUP]
+    order += [name for name in groups if name != GROUP and name not in order]
+    return rebuild_profile(document, groups, [GROUP] + order)
 
 
 def install_environment(text, *, sourced=False):
@@ -252,13 +294,35 @@ def restore_ini(before, after, current):
 
 def profile_groups(document):
     result = {}
-    for section, values in document.items():
-        if re.fullmatch(r"Groups/\d+", section):
-            name = values.get("Name", "")
-            if name in result:
-                raise RuntimeError(f"Duplicate profile group: {name}")
-            result[name] = {key[len(section):]: value for key, value in document.items()
-                            if key == section or key.startswith(section + "/")}
+    sections = sorted((s for s in document if re.fullmatch(r"Groups/\d+", s)),
+                      key=lambda s: int(s.split("/")[1]))
+    for section in sections:
+        name = document[section].get("Name", "")
+        group = {key[len(section):]: value.copy() for key, value in document.items()
+                 if key == section or key.startswith(section + "/")}
+        if name == GROUP:
+            # Fcitx concatenates items when loading duplicate group names. It
+            # may already have saved that merged list before setup stops it.
+            items = sorted((k for k in group if re.fullmatch(r"/Items/\d+", k)),
+                           key=lambda k: int(k.rsplit("/", 1)[1]))
+            # Do not rewrite an unfamiliar nested item format.
+            if not any(re.match(r"/Items/\d+/", k) for k in group):
+                unique = []
+                for key in items:
+                    value = group.pop(key)
+                    if value not in unique:
+                        unique.append(value)
+                group.update({f"/Items/{n}": value for n, value in enumerate(unique)})
+        if name in result:
+            previous = result[name]
+            comparable = {**group, "": {**group[""], "DefaultIM": previous[""].get("DefaultIM")}}
+            methods = {v.get("Name") for k, v in group.items() if re.fullmatch(r"/Items/\d+", k)}
+            if (name != GROUP or comparable != previous or
+                    group[""].get("DefaultIM") not in methods or
+                    previous[""].get("DefaultIM") not in methods):
+                raise RuntimeError(f"Conflicting duplicate profile group: {name}; profile kept unchanged")
+        else:
+            result[name] = group
     return result
 
 
@@ -267,7 +331,7 @@ def restore_profile(before, after, current):
     # Group identity is its Name; numeric on-disk indices are not stable.
     if current is None:
         return None, ["file removed"] if before is not None else []
-    old, ours, live = ini(before), ini(after), ini(current)
+    old, ours, live = profile_ini(before), profile_ini(after), profile_ini(current)
     a, b, c = (profile_groups(document) for document in (old, ours, live))
     conflicts = []
     live_group = c.get(GROUP)
@@ -284,23 +348,15 @@ def restore_profile(before, after, current):
             c.pop(GROUP, None)
     elif c.get(GROUP) != a.get(GROUP):
         conflicts.append(GROUP)
-    def order(document):
-        return [value for key, value in sorted(document.get("GroupOrder", {}).items(),
-                                               key=lambda item: int(item[0]))]
-    names = order(old) if order(live) == order(ours) else order(live)
+    names = profile_order(old) if profile_order(live) == profile_order(ours) else profile_order(live)
     names = [name for name in names if name in c]
     names += [name for name in c if name not in names]
-    result = {section: values for section, values in live.items()
-              if not re.match(r"Groups/\d+(?:/|$)", section) and section != "GroupOrder"}
-    for index, (name, sections) in enumerate(c.items()):
-        for suffix, values in sections.items():
-            result[f"Groups/{index}{suffix}"] = values
-    result["GroupOrder"] = {str(n): name for n, name in enumerate(names)}
+    result = rebuild_profile(live, c, names)
     extra = lambda doc: {k: v for k, v in doc.items() if v and
                              not re.match(r"Groups/\d+(?:/|$)", k) and k != "GroupOrder"}
-    if c == a and names == order(old) and extra(live) == extra(old):
+    if c == a and names == profile_order(old) and extra(live) == extra(old):
         return before, conflicts
-    return dump(result), conflicts
+    return profile_dump(result), conflicts
 
 
 class Setup:
@@ -382,7 +438,7 @@ class Setup:
         if legacy and self.journal.get("version", "").startswith("0.1."):
             source, _ = restore_ini(legacy["before"], legacy["after"], source)
         self.write(config_path, dump(config_document(source)), "ini")
-        self.write(base / "profile", dump(profile_document(read(base / "profile"))), "profile")
+        self.write(base / "profile", profile_dump(profile_document(read(base / "profile"))), "profile")
         path = base / "conf/xcb.conf"
         document = ini(read(path))
         document[ROOT]["Allow Overriding System XKB Settings"] = "True"
